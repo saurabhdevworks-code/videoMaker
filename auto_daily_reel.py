@@ -68,6 +68,39 @@ def ensure_sfx():
         if not os.path.exists(out):
             subprocess.run(["ffmpeg", "-y", *args, "-ar", "44100", "-b:a", "128k", out], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
+def _unsplash_search(query: str, access_key: str, limit: int = 10) -> list[str]:
+    """Return candidate photo URLs from Unsplash API for a query."""
+    if not access_key:
+        return []
+    params = urllib.parse.urlencode({
+        "query": query,
+        "per_page": str(limit),
+        "orientation": "portrait",
+    })
+    url = f"https://api.unsplash.com/search/photos?{params}"
+    req = urllib.request.Request(url, headers={
+        "Authorization": f"Client-ID {access_key}",
+        "Accept-Version": "v1",
+        "User-Agent": "KisanBadlegaBot/1.0",
+    })
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except Exception as e:
+        print(f"Unsplash search failed for '{query}' ({e})")
+        return []
+    bad_words = ("car", "vehicle", "automobile", "sedan", "suv", "traffic", "highway", "laptop", "smartphone", "office")
+    urls: list[str] = []
+    for item in data.get("results") or []:
+        desc = f"{item.get('alt_description') or ''} {item.get('description') or ''}".lower()
+        if any(f" {bw} " in f" {desc} " for bw in bad_words):
+            continue
+        u = (item.get("urls") or {}).get("regular") or (item.get("urls") or {}).get("full")
+        if u and u not in urls:
+            urls.append(u)
+    return urls
+
+
 def _wikimedia_search(query: str, limit: int = 12) -> list[str]:
     """Return candidate JPEG/PNG photo URLs from Wikimedia Commons for a query."""
     params = urllib.parse.urlencode({
@@ -115,16 +148,39 @@ def _wikimedia_search(query: str, limit: int = 12) -> list[str]:
 def fetch_topic_photos(row: dict, slug: str) -> list[str]:
     """Fetch 3 real topic-matched photos via Wikimedia Commons, reusing same-topic photos before local fallback."""
     topic_en = (row.get("topic_name") or row.get("slug") or "indian farming").replace("_", " ").strip()
-    stop = {"business", "farming", "cultivation", "model", "profit", "india", "in", "crop", "and", "of"}
-    core_words = [w for w in topic_en.split() if w.lower() not in stop]
-    core = " ".join(core_words) if core_words else topic_en
+    stop = {
+        "business", "farming", "cultivation", "model", "profit", "india", "in",
+        "crop", "crops", "and", "of", "best", "new", "top", "varieties", "variety",
+        "icar", "iari", "rabi", "kharif", "zaid", "high", "yield", "modern",
+        "smart", "guide", "tips", "2024", "2025", "2026", "2027",
+    }
+    core_words = [w for w in topic_en.split() if w.lower() not in stop and not w.isdigit()]
+    core = " ".join(core_words) if core_words else "indian agriculture"
 
+    unsplash_key = os.environ.get("UNSPLASH_ACCESS_KEY", "").strip()
     candidate_urls: list[str] = []
-    for q in dict.fromkeys([core, f"{core} agriculture", topic_en]):
-        for u in _wikimedia_search(q):
+    queries = list(dict.fromkeys([
+        core,
+        f"{core} agriculture",
+        f"{core} farm",
+        f"{core} plant",
+        f"{core} harvest",
+        topic_en,
+    ]))
+    if unsplash_key:
+        for q in queries:
+            for u in _unsplash_search(q, unsplash_key, limit=10):
+                if u not in candidate_urls:
+                    candidate_urls.append(u)
+            if len(candidate_urls) >= 9:
+                break
+    for q in queries:
+        if len(candidate_urls) >= 12:
+            break
+        for u in _wikimedia_search(q, limit=15):
             if u not in candidate_urls:
                 candidate_urls.append(u)
-        if len(candidate_urls) >= 6:
+        if len(candidate_urls) >= 12:
             break
 
     headers = {"User-Agent": "KisanBadlegaBot/1.0 (https://github.com/saurabhdevworks-code/videoMaker)"}
@@ -153,13 +209,13 @@ def fetch_topic_photos(row: dict, slug: str) -> list[str]:
         except Exception as e:
             print(f"Wikimedia download skipped ({e})")
 
-    # Pad missing slots with same-topic photo first so we never mix mismatched fallback crops
-    if photos:
-        while len(photos) < 3:
-            photos.append(photos[len(photos) % len(photos)])
-    else:
-        photos = list(FALLBACK_PHOTOS)
-    return photos
+    # Fill any remaining slots with distinct fallback photos (never reuse the same image)
+    for fb in FALLBACK_PHOTOS:
+        if len(photos) >= 3:
+            break
+        if fb not in photos:
+            photos.append(fb)
+    return photos[:3]
 
 def _list_gemini_text_models() -> list[str]:
     try:
@@ -256,7 +312,7 @@ def strict_fit_voice(path: str, max_sec: float = 5.5) -> float:
     ).decode().strip())
     if dur <= max_sec:
         return dur
-    tempo = min(1.65, round(dur / max_sec + 0.03, 2))
+    tempo = min(1.12, round(dur / max_sec + 0.02, 2))
     tmp = f"_strict_{os.path.basename(path)}"
     subprocess.run(
         ["ffmpeg", "-y", "-i", path, "-af", f"atempo={tempo}", "-ar", "44100", "-b:a", "192k", tmp],
@@ -266,21 +322,13 @@ def strict_fit_voice(path: str, max_sec: float = 5.5) -> float:
     dur2 = float(subprocess.check_output(
         ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", path]
     ).decode().strip())
-    if dur2 > max_sec:
-        fade_st = max(0.1, round(max_sec - 0.15, 2))
-        subprocess.run(
-            ["ffmpeg", "-y", "-i", path, "-t", str(max_sec), "-af", f"afade=t=out:st={fade_st}:d=0.15", "-ar", "44100", "-b:a", "192k", tmp],
-            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        )
-        os.replace(tmp, path)
-    return max_sec
+    return dur2
 
 async def edge_fallback(txt: str, fn: str, max_sec: float):
     raw = f"_raw_{os.path.basename(fn)}"
     last_err = None
     attempts = [
-        ("hi-IN-MadhurNeural", {"rate": "+6%", "pitch": "-4Hz"}),
-        ("hi-IN-MadhurNeural", {"rate": "+6%"}),
+        ("hi-IN-MadhurNeural", {"pitch": "-4Hz"}),
         ("hi-IN-MadhurNeural", {}),
         ("hi-IN-SwaraNeural", {}),
     ]
@@ -306,9 +354,9 @@ async def edge_fallback(txt: str, fn: str, max_sec: float):
 
 def build_voices_script(row: dict) -> list[tuple[str, float]]:
     return [
-        (f"पुरानी फसलें छोड़िए! {row['hook_title']} — जानिए असली फ़ॉर्मूला!", 5.4),
-        (f"जहाँ {row['base_label']} सिर्फ़ {row['base_num']} मिलता है, वहीं {row['hi_label']} {row['hi_num']} तक जाता है — {row['hi_foot']}", 5.4),
-        (f"बस {row['step1_t']} और {row['step2_t']} अपनाकर {row['profit_digits']} कमाएं! किसान बदलेगा को फ़ॉलो करें!", 5.4),
+        (f"{row['hook_title']} — जानिए सही फ़ॉर्मूला!", 6.8),
+        (f"{row['base_label']} में {row['base_num']}, पर {row['hi_label']} में {row['hi_num']} कमाई!", 6.8),
+        (f"{row['step1_t']} और {row['step2_t']} से {row['profit_digits']} कमाएं!", 6.8),
     ]
 
 def build_html(row: dict, photos: list[str], voice_files: list[str], out_html: str, template_path: str = TEMPLATE_PATH):
